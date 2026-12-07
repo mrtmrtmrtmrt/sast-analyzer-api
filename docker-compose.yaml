@@ -1,0 +1,32 @@
+# docker-compose.yaml для варианта №25 «Анализатор безопасности (SAST)»
+services:
+  app:
+    build: .
+    container_name: sast-api
+    ports:
+      - "8080:8000"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@db:5432/sast_db
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    container_name: sast-db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: sast_db
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d sast_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
