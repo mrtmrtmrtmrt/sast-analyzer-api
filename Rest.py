@@ -1,14 +1,15 @@
 # Rest.py
-# REST API на FastAPI для варианта №25 «Анализатор безопасности (SAST)»
-# Версия 1.1.0 (исправлено по результатам верификации 3.1-В)
-# Трассировка ЛР№3 <- ЛР№2:
-#   - Т1: Project, SourceFile, Scan, Finding, BaseRule (статический анализ)
+# REST API на FastAPI + SQLAlchemy (PostgreSQL / SQLite)
+# Вариант №25 «Анализатор безопасности исходного кода (SAST)»
+# Версия 1.2.0 (полный профиль ЛР№3, уровень У4):
+#   - ORM-модели SQLAlchemy с индексами по FK и каскадным удалением
+#   - Автовыбор БД: PostgreSQL (через DATABASE_URL в Docker) или SQLite
+#   - Т1: Project, Scan, Finding, BaseRule (статический анализ + /rules)
 #   - Т2: FilterCriteria, TriageDecision, QualityGateEvaluator (/validate)
 #   - Т3: Report, IReportExporter — JSON / HTML / SARIF (/export, /reports)
 #
-# Установка: pip install "fastapi[standard]" uvicorn
-# Запуск:    uvicorn Rest:app --reload --port 9000
-# Swagger:   http://127.0.0.1:9000/docs
+# Запуск локально: uvicorn Rest:app --reload --port 9000
+# Запуск в Docker: docker compose up --build -d
 
 import hashlib
 import html
@@ -16,25 +17,235 @@ import json
 import os
 import re
 from abc import ABC, abstractmethod
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Dict, List, Literal, Optional, Tuple
+from typing import Dict, Generator, List, Literal, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, Path, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Path, Query, status
 from pydantic import BaseModel, Field, field_validator, model_validator
+from sqlalchemy import (
+    Column,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    create_engine,
+    event,
+    func,
+    text,
+)
+from sqlalchemy.orm import (
+    DeclarativeBase,
+    Session,
+    relationship,
+    sessionmaker,
+)
+
+# Совместимость со свежим Starlette (без StarletteDeprecationWarning)
+HTTP_422 = getattr(status, "HTTP_422_UNPROCESSABLE_CONTENT", 422)
 
 # ---------------------------------------------------------------------------
-# Инициализация приложения FastAPI и метаданные OpenAPI / Swagger
+# Настройка SQLAlchemy: PostgreSQL (Docker) или локальный SQLite
 # ---------------------------------------------------------------------------
+
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./sast_local.db")
+IS_SQLITE = DATABASE_URL.startswith("sqlite")
+
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if IS_SQLITE else {},
+    pool_pre_ping=not IS_SQLITE,
+)
+
+if IS_SQLITE:
+    @event.listens_for(engine, "connect")
+    def _enable_sqlite_fk(dbapi_conn, _connection_record) -> None:
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+SessionLocal = sessionmaker(
+    autocommit=False, autoflush=False, bind=engine
+)
+
+
+class Base(DeclarativeBase):
+    """Базовый класс ORM-моделей SQLAlchemy."""
+
+
+# ---------------------------------------------------------------------------
+# ORM-модели SQLAlchemy (ЛР№1 ER -> ЛР№2 Классы -> ЛР№3 Таблицы БД)
+# ---------------------------------------------------------------------------
+
+class ProjectORM(Base):
+    """Таблица проектов (сущность ПРОЕКТ, накопитель D1)."""
+
+    __tablename__ = "projects"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), unique=True, nullable=False, index=True)
+    repo_url = Column(String(500), nullable=False)
+    language = Column(String(32), nullable=False)
+    created_at = Column(String(64), nullable=False)
+
+    scans = relationship(
+        "ScanORM",
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
+
+
+class ScanORM(Base):
+    """Таблица сканирований (сущность СКАНИРОВАНИЕ, накопитель D3)."""
+
+    __tablename__ = "scans"
+
+    id = Column(Integer, primary_key=True, index=True)
+    project_id = Column(
+        Integer,
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    commit_sha = Column(String(40), nullable=False)
+    trigger_type = Column(String(32), nullable=False)
+    status = Column(String(32), nullable=False)
+    started_at = Column(String(64), nullable=False)
+    duration_ms = Column(Integer, nullable=False)
+
+    project = relationship("ProjectORM", back_populates="scans")
+    findings = relationship(
+        "FindingORM",
+        back_populates="scan",
+        cascade="all, delete-orphan",
+        order_by="FindingORM.id",
+    )
+    triage_audit = relationship(
+        "TriageDecisionORM",
+        back_populates="scan",
+        cascade="all, delete-orphan",
+        order_by="TriageDecisionORM.id",
+    )
+    reports = relationship(
+        "ReportORM",
+        back_populates="scan",
+        cascade="all, delete-orphan",
+        order_by="ReportORM.id",
+    )
+
+
+class FindingORM(Base):
+    """Таблица найденных уязвимостей (сущность НАХОДКА, накопитель D3)."""
+
+    __tablename__ = "findings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    scan_id = Column(
+        Integer,
+        ForeignKey("scans.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    file_path = Column(String(300), nullable=False)
+    line = Column(Integer, nullable=False)
+    column_num = Column(Integer, nullable=False)
+    rule_code = Column(String(64), nullable=False, index=True)
+    cwe_id = Column(String(32), nullable=False)
+    severity = Column(String(16), nullable=False, index=True)
+    code_snippet = Column(Text, nullable=False)
+    status = Column(String(32), nullable=False, default="new", index=True)
+    confidence = Column(Float, nullable=False)
+    fingerprint = Column(String(64), nullable=False, index=True)
+
+    scan = relationship("ScanORM", back_populates="findings")
+
+
+class TriageDecisionORM(Base):
+    """Таблица журнала аудита триажа (РЕШЕНИЕ_ТРИАЖА, накопитель D4)."""
+
+    __tablename__ = "triage_decisions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    scan_id = Column(
+        Integer,
+        ForeignKey("scans.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    finding_id = Column(
+        Integer,
+        ForeignKey("findings.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    old_status = Column(String(32), nullable=False)
+    new_status = Column(String(32), nullable=False)
+    comment = Column(Text, nullable=False)
+    reviewer_login = Column(String(100), nullable=False)
+    reviewer_role = Column(String(32), nullable=False)
+    decided_at = Column(String(64), nullable=False)
+
+    scan = relationship("ScanORM", back_populates="triage_audit")
+
+
+class ReportORM(Base):
+    """Таблица выпущенных отчётов (сущность ОТЧЁТ, накопитель D6)."""
+
+    __tablename__ = "reports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    scan_id = Column(
+        Integer,
+        ForeignKey("scans.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    format = Column(String(16), nullable=False)
+    file_name = Column(String(200), nullable=False)
+    mime_type = Column(String(64), nullable=False)
+    size_bytes = Column(Integer, nullable=False)
+    generated_at = Column(String(64), nullable=False)
+    comparison_json = Column(Text, nullable=True)
+
+    scan = relationship("ScanORM", back_populates="reports")
+
+
+def init_db() -> None:
+    """Создаёт таблицы в БД, если они ещё не существуют."""
+    Base.metadata.create_all(bind=engine)
+
+
+def get_db() -> Generator[Session, None, None]:
+    """Провайдер сессии SQLAlchemy для маршрутов FastAPI."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Инициализация приложения FastAPI (lifespan вместо устаревшего on_event)
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Создаёт таблицы БД при старте приложения."""
+    init_db()
+    yield
+
 
 app = FastAPI(
     title="SAST Security Analyzer API",
     description=(
         "REST-интерфейс анализатора безопасности исходного кода (SAST) "
-        "по моделям ЛР№1–ЛР№2 (вариант №25): CRUD по проектам и "
-        "сканированиям, фильтрация находок, настройка правил, проверка "
-        "Quality Gate (/validate) и экспорт отчётов (/export, /reports)."
+        "по моделям ЛР№1–ЛР№2 (вариант №25): SQLAlchemy + PostgreSQL, "
+        "CRUD по проектам и сканированиям, фильтрация находок, настройка "
+        "правил, Quality Gate (/validate) и экспорт (/export, /reports)."
     ),
-    version="1.1.0",
+    version="1.2.0",
+    lifespan=lifespan,
 )
 
 # ---------------------------------------------------------------------------
@@ -104,7 +315,7 @@ class ProjectCreate(BaseModel):
 
 
 class Project(ProjectCreate):
-    """Модель проекта в хранилище."""
+    """Модель проекта в ответе API."""
 
     id: int
     created_at: str
@@ -346,6 +557,76 @@ class ReportMetadata(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Преобразование ORM -> Pydantic-схемы
+# ---------------------------------------------------------------------------
+
+def _project_to_schema(obj: ProjectORM) -> Project:
+    return Project(
+        id=obj.id,
+        name=obj.name,
+        repo_url=obj.repo_url,
+        language=obj.language,
+        created_at=obj.created_at,
+    )
+
+
+def _finding_to_schema(obj: FindingORM) -> Finding:
+    return Finding(
+        id=obj.id,
+        scan_id=obj.scan_id,
+        file_path=obj.file_path,
+        line=obj.line,
+        column_num=obj.column_num,
+        rule_code=obj.rule_code,
+        cwe_id=obj.cwe_id,
+        severity=obj.severity,
+        code_snippet=obj.code_snippet,
+        status=obj.status,
+        confidence=obj.confidence,
+        fingerprint=obj.fingerprint,
+    )
+
+
+def _scan_to_schema(obj: ScanORM) -> Scan:
+    return Scan(
+        id=obj.id,
+        project_id=obj.project_id,
+        commit_sha=obj.commit_sha,
+        trigger_type=obj.trigger_type,
+        status=obj.status,
+        started_at=obj.started_at,
+        duration_ms=obj.duration_ms,
+        findings=[_finding_to_schema(f) for f in obj.findings],
+        triage_audit=[
+            TriageDecision(
+                finding_id=t.finding_id,
+                old_status=t.old_status,
+                new_status=t.new_status,
+                comment=t.comment,
+                reviewer_login=t.reviewer_login,
+                reviewer_role=t.reviewer_role,
+                decided_at=t.decided_at,
+            )
+            for t in obj.triage_audit
+        ],
+    )
+
+
+def _report_to_schema(obj: ReportORM) -> ReportMetadata:
+    comp = json.loads(obj.comparison_json) if obj.comparison_json else None
+    return ReportMetadata(
+        id=obj.id,
+        scan_id=obj.scan_id,
+        format=obj.format,
+        file_name=obj.file_name,
+        mime_type=obj.mime_type,
+        size_bytes=obj.size_bytes,
+        generated_at=obj.generated_at,
+        comparison=comp,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Доменная логика из ЛР№2: Правила SAST (BaseRule) и Стратегии экспорта
 # ---------------------------------------------------------------------------
 
@@ -432,13 +713,10 @@ def _make_fingerprint(rule_code: str, file_path: str, line: int) -> str:
     return hashlib.sha256(raw).hexdigest()[:16]
 
 
-def run_sast_analysis(
-    scan_id: int, files: List[SourceFileInput]
-) -> List[Finding]:
+def run_sast_analysis(files: List[SourceFileInput]) -> List[FindingORM]:
     """Применяет активные правила к файлам и выполняет дедупликацию (Т1)."""
-    findings: List[Finding] = []
+    findings: List[FindingORM] = []
     seen_fingerprints = set()
-    finding_id = 1
 
     for src in files:
         lines_list = src.content.splitlines()
@@ -452,9 +730,7 @@ def run_sast_analysis(
                     continue
                 seen_fingerprints.add(fp)
                 findings.append(
-                    Finding(
-                        id=finding_id,
-                        scan_id=scan_id,
+                    FindingORM(
                         file_path=src.path,
                         line=line_num,
                         column_num=col,
@@ -467,7 +743,6 @@ def run_sast_analysis(
                         fingerprint=fp,
                     )
                 )
-                finding_id += 1
     return findings
 
 
@@ -601,7 +876,7 @@ class SarifExporter(IReportExporter):
                     "tool": {
                         "driver": {
                             "name": "SAST Security Analyzer",
-                            "version": "1.1.0",
+                            "version": "1.2.0",
                         }
                     },
                     "results": results,
@@ -619,18 +894,6 @@ EXPORTERS: Dict[ExportFormatType, IReportExporter] = {
 
 
 # ---------------------------------------------------------------------------
-# In-memory хранилище (эмуляция накопителей D1–D6 до подключения PostgreSQL)
-# ---------------------------------------------------------------------------
-
-projects_db: Dict[int, Project] = {}
-scans_db: Dict[int, Scan] = {}
-reports_db: Dict[int, ReportMetadata] = {}
-_next_project_id = 1
-_next_scan_id = 1
-_next_report_id = 1
-
-
-# ---------------------------------------------------------------------------
 # 1. Служебные маршруты (service): GET / и GET /health
 # ---------------------------------------------------------------------------
 
@@ -640,22 +903,22 @@ def root() -> dict:
     return {
         "service": "SAST Security Analyzer API",
         "variant": 25,
-        "version": "1.1.0",
+        "version": "1.2.0",
         "docs": "/docs",
         "health": "/health",
     }
 
 
 @app.get("/health", tags=["service"])
-def health_check() -> dict:
-    """Проверка работоспособности сервиса (для мониторинга и Docker)."""
-    db_configured = bool(os.getenv("DATABASE_URL"))
+def health_check(db: Session = Depends(get_db)) -> dict:
+    """Проверяет работоспособность API и подключение к БД (Docker/ЛР№4)."""
+    db.execute(text("SELECT 1"))
     return {
         "status": "ok",
-        "storage_mode": "postgresql_env" if db_configured else "in_memory",
-        "projects_count": len(projects_db),
-        "scans_count": len(scans_db),
-        "reports_count": len(reports_db),
+        "database": "sqlite" if IS_SQLITE else "postgresql",
+        "projects_count": db.query(ProjectORM).count(),
+        "scans_count": db.query(ScanORM).count(),
+        "reports_count": db.query(ReportORM).count(),
         "active_rules_count": sum(1 for r in ACTIVE_RULES if r.is_active),
     }
 
@@ -665,9 +928,10 @@ def health_check() -> dict:
 # ---------------------------------------------------------------------------
 
 @app.get("/projects", response_model=List[Project], tags=["projects"])
-def list_projects() -> List[Project]:
+def list_projects(db: Session = Depends(get_db)) -> List[Project]:
     """Возвращает список всех зарегистрированных проектов."""
-    return list(projects_db.values())
+    rows = db.query(ProjectORM).order_by(ProjectORM.id).all()
+    return [_project_to_schema(p) for p in rows]
 
 
 @app.post(
@@ -676,102 +940,104 @@ def list_projects() -> List[Project]:
     status_code=status.HTTP_201_CREATED,
     tags=["projects"],
 )
-def create_project(payload: ProjectCreate) -> Project:
+def create_project(
+    payload: ProjectCreate,
+    db: Session = Depends(get_db),
+) -> Project:
     """Создаёт проект с проверкой уникальности имени (409 при дубликате)."""
-    global _next_project_id
-    for existing in projects_db.values():
-        if existing.name.lower() == payload.name.lower():
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Проект с именем '{payload.name}' уже существует",
-            )
+    dup = (
+        db.query(ProjectORM)
+        .filter(func.lower(ProjectORM.name) == payload.name.lower())
+        .first()
+    )
+    if dup is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Проект с именем '{payload.name}' уже существует",
+        )
 
-    project = Project(
-        id=_next_project_id,
+    project = ProjectORM(
         name=payload.name,
         repo_url=payload.repo_url,
         language=payload.language,
         created_at=datetime.now(timezone.utc).isoformat(),
     )
-    projects_db[_next_project_id] = project
-    _next_project_id += 1
-    return project
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+    return _project_to_schema(project)
 
 
 @app.get("/projects/{project_id}", response_model=Project, tags=["projects"])
 def get_project(
     project_id: int = Path(..., ge=1, description="ID проекта"),
+    db: Session = Depends(get_db),
 ) -> Project:
     """Возвращает один проект по ID или 404, если проект не найден."""
-    project = projects_db.get(project_id)
+    project = db.get(ProjectORM, project_id)
     if project is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Проект с id={project_id} не найден",
         )
-    return project
+    return _project_to_schema(project)
 
 
 @app.put("/projects/{project_id}", response_model=Project, tags=["projects"])
 def update_project(
     payload: ProjectCreate,
     project_id: int = Path(..., ge=1, description="ID проекта"),
+    db: Session = Depends(get_db),
 ) -> Project:
     """Обновляет существующий проект целиком (404 / 409)."""
-    existing = projects_db.get(project_id)
-    if existing is None:
+    project = db.get(ProjectORM, project_id)
+    if project is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Проект с id={project_id} не найден",
         )
-    for pid, other in projects_db.items():
-        if pid != project_id and other.name.lower() == payload.name.lower():
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Проект с именем '{payload.name}' уже существует",
-            )
-
-    updated = Project(
-        id=project_id,
-        name=payload.name,
-        repo_url=payload.repo_url,
-        language=payload.language,
-        created_at=existing.created_at,
+    dup = (
+        db.query(ProjectORM)
+        .filter(
+            func.lower(ProjectORM.name) == payload.name.lower(),
+            ProjectORM.id != project_id,
+        )
+        .first()
     )
-    projects_db[project_id] = updated
-    return updated
+    if dup is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Проект с именем '{payload.name}' уже существует",
+        )
+
+    project.name = payload.name
+    project.repo_url = payload.repo_url
+    project.language = payload.language
+    db.commit()
+    db.refresh(project)
+    return _project_to_schema(project)
 
 
 @app.delete("/projects/{project_id}", tags=["projects"])
 def delete_project(
     project_id: int = Path(..., ge=1, description="ID проекта"),
+    db: Session = Depends(get_db),
 ) -> dict:
     """Удаляет проект и каскадно удаляет его сканирования и отчёты (404)."""
-    if project_id not in projects_db:
+    project = db.get(ProjectORM, project_id)
+    if project is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Проект с id={project_id} не найден",
         )
-    del projects_db[project_id]
-
-    removed_scan_ids = [
-        sid for sid, scan in scans_db.items() if scan.project_id == project_id
-    ]
-    for sid in removed_scan_ids:
-        del scans_db[sid]
-
-    removed_report_ids = [
-        rid
-        for rid, rep in reports_db.items()
-        if rep.scan_id in removed_scan_ids
-    ]
-    for rid in removed_report_ids:
-        del reports_db[rid]
-
+    scans_cnt = len(project.scans)
+    reports_cnt = sum(len(s.reports) for s in project.scans)
+    db.delete(project)
+    db.commit()
     return {
         "message": f"Проект id={project_id} удалён",
-        "deleted_scans": len(removed_scan_ids),
-        "deleted_reports": len(removed_report_ids),
+        "deleted_scans": scans_cnt,
+        "deleted_reports": reports_cnt,
     }
 
 
@@ -784,12 +1050,13 @@ def list_scans(
     project_id: Optional[int] = Query(
         default=None, ge=1, description="Фильтр по ID проекта"
     ),
+    db: Session = Depends(get_db),
 ) -> List[Scan]:
     """Возвращает список сканирований с опциональной фильтрацией по проекту."""
-    scans = list(scans_db.values())
+    query = db.query(ScanORM).order_by(ScanORM.id)
     if project_id is not None:
-        scans = [s for s in scans if s.project_id == project_id]
-    return scans
+        query = query.filter(ScanORM.project_id == project_id)
+    return [_scan_to_schema(s) for s in query.all()]
 
 
 @app.post(
@@ -798,49 +1065,52 @@ def list_scans(
     status_code=status.HTTP_201_CREATED,
     tags=["scans"],
 )
-def create_scan(payload: ScanCreate) -> Scan:
+def create_scan(
+    payload: ScanCreate,
+    db: Session = Depends(get_db),
+) -> Scan:
     """Запускает SAST-сканирование файлов проекта (422 если project_id нет)."""
-    global _next_scan_id
-    if payload.project_id not in projects_db:
+    project = db.get(ProjectORM, payload.project_id)
+    if project is None:
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code=HTTP_422,
             detail=f"Проект с id={payload.project_id} не существует",
         )
 
     started = datetime.now(timezone.utc)
-    findings = run_sast_analysis(_next_scan_id, payload.files)
+    finding_rows = run_sast_analysis(payload.files)
     duration_ms = max(
         1, int((datetime.now(timezone.utc) - started).total_seconds() * 1000)
     )
 
-    scan = Scan(
-        id=_next_scan_id,
+    scan = ScanORM(
         project_id=payload.project_id,
         commit_sha=payload.commit_sha,
         trigger_type=payload.trigger_type,
         status="completed",
         started_at=started.isoformat(),
         duration_ms=duration_ms,
-        findings=findings,
-        triage_audit=[],
+        findings=finding_rows,
     )
-    scans_db[_next_scan_id] = scan
-    _next_scan_id += 1
-    return scan
+    db.add(scan)
+    db.commit()
+    db.refresh(scan)
+    return _scan_to_schema(scan)
 
 
 @app.get("/scans/{scan_id}", response_model=Scan, tags=["scans"])
 def get_scan(
     scan_id: int = Path(..., ge=1, description="ID сканирования"),
+    db: Session = Depends(get_db),
 ) -> Scan:
     """Возвращает результаты одного сканирования с находками (404)."""
-    scan = scans_db.get(scan_id)
+    scan = db.get(ScanORM, scan_id)
     if scan is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Сканирование с id={scan_id} не найдено",
         )
-    return scan
+    return _scan_to_schema(scan)
 
 
 @app.get(
@@ -856,43 +1126,48 @@ def filter_findings(
     finding_status: Optional[FindingStatusType] = Query(
         default=None, alias="status"
     ),
+    db: Session = Depends(get_db),
 ) -> List[Finding]:
     """Фильтрует находки сканирования (Т2, ФТ-09, FilterCriteria)."""
-    scan = scans_db.get(scan_id)
+    scan = db.get(ScanORM, scan_id)
     if scan is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Сканирование с id={scan_id} не найдено",
         )
 
-    result = scan.findings
+    query = (
+        db.query(FindingORM)
+        .filter(FindingORM.scan_id == scan_id)
+        .order_by(FindingORM.id)
+    )
     if severity is not None:
-        result = [f for f in result if f.severity == severity]
+        query = query.filter(FindingORM.severity == severity)
     if file_path is not None:
-        result = [f for f in result if file_path in f.file_path]
+        query = query.filter(FindingORM.file_path.contains(file_path))
     if rule_code is not None:
-        result = [f for f in result if f.rule_code == rule_code]
+        query = query.filter(FindingORM.rule_code == rule_code)
     if finding_status is not None:
-        result = [f for f in result if f.status == finding_status]
-    return result
+        query = query.filter(FindingORM.status == finding_status)
+    return [_finding_to_schema(f) for f in query.all()]
 
 
 @app.put("/scans/{scan_id}", response_model=Scan, tags=["scans"])
 def update_scan(
     payload: ScanUpdate,
     scan_id: int = Path(..., ge=1, description="ID сканирования"),
+    db: Session = Depends(get_db),
 ) -> Scan:
     """Атомарно обновляет сканирование и применяет решения триажа (Т2)."""
-    scan = scans_db.get(scan_id)
+    scan = db.get(ScanORM, scan_id)
     if scan is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Сканирование с id={scan_id} не найдено",
         )
 
-    # Шаг 1: предварительная проверка всех обновлений (атомарность)
     findings_by_id = {f.id: f for f in scan.findings}
-    validated: List[Tuple[Finding, FindingTriageUpdate]] = []
+    validated: List[Tuple[FindingORM, FindingTriageUpdate]] = []
     for upd in payload.triage_updates:
         finding = findings_by_id.get(upd.finding_id)
         if finding is None:
@@ -916,12 +1191,12 @@ def update_scan(
             )
         validated.append((finding, upd))
 
-    # Шаг 2: применение изменений после успешной проверки всего пакета
     if payload.commit_sha is not None:
         scan.commit_sha = payload.commit_sha
 
     for finding, upd in validated:
-        decision = TriageDecision(
+        decision = TriageDecisionORM(
+            scan_id=scan.id,
             finding_id=finding.id,
             old_status=finding.status,
             new_status=upd.new_status,
@@ -931,31 +1206,31 @@ def update_scan(
             decided_at=datetime.now(timezone.utc).isoformat(),
         )
         finding.status = upd.new_status
-        scan.triage_audit.append(decision)
+        db.add(decision)
 
-    scans_db[scan_id] = scan
-    return scan
+    db.commit()
+    db.refresh(scan)
+    return _scan_to_schema(scan)
 
 
 @app.delete("/scans/{scan_id}", tags=["scans"])
 def delete_scan(
     scan_id: int = Path(..., ge=1, description="ID сканирования"),
+    db: Session = Depends(get_db),
 ) -> dict:
     """Удаляет сканирование и связанные с ним отчёты (404)."""
-    if scan_id not in scans_db:
+    scan = db.get(ScanORM, scan_id)
+    if scan is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Сканирование с id={scan_id} не найдено",
         )
-    del scans_db[scan_id]
-    removed_reports = [
-        rid for rid, rep in reports_db.items() if rep.scan_id == scan_id
-    ]
-    for rid in removed_reports:
-        del reports_db[rid]
+    reports_cnt = len(scan.reports)
+    db.delete(scan)
+    db.commit()
     return {
         "message": f"Сканирование id={scan_id} удалено",
-        "deleted_reports": len(removed_reports),
+        "deleted_reports": reports_cnt,
     }
 
 
@@ -999,9 +1274,12 @@ def update_rule(rule_code: str, payload: RuleUpdate) -> RuleInfo:
     response_model=ValidateResponse,
     tags=["operations"],
 )
-def validate_scan(req: ValidateRequest) -> ValidateResponse:
+def validate_scan(
+    req: ValidateRequest,
+    db: Session = Depends(get_db),
+) -> ValidateResponse:
     """Проверяет порог Quality Gate для CI/CD (Т2, ФТ-14)."""
-    scan = scans_db.get(req.scan_id)
+    scan = db.get(ScanORM, req.scan_id)
     if scan is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1043,35 +1321,38 @@ def validate_scan(req: ValidateRequest) -> ValidateResponse:
     response_model=ExportResponse,
     tags=["operations"],
 )
-def export_report(req: ExportRequest) -> ExportResponse:
-    """Формирует, сохраняет и экспортирует отчёт JSON/HTML/SARIF (Т3)."""
-    global _next_report_id
-    scan = scans_db.get(req.scan_id)
-    if scan is None:
+def export_report(
+    req: ExportRequest,
+    db: Session = Depends(get_db),
+) -> ExportResponse:
+    """Формирует, сохраняет в БД и экспортирует отчёт JSON/HTML/SARIF (Т3)."""
+    scan_orm = db.get(ScanORM, req.scan_id)
+    if scan_orm is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Сканирование с id={req.scan_id} не найдено",
         )
 
+    scan = _scan_to_schema(scan_orm)
     comparison: Optional[Dict[str, int]] = None
     if req.base_scan_id is not None:
-        base_scan = scans_db.get(req.base_scan_id)
-        if base_scan is None:
+        base_orm = db.get(ScanORM, req.base_scan_id)
+        if base_orm is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=(
                     f"Базовое сканирование id={req.base_scan_id} не найдено"
                 ),
             )
-        if base_scan.project_id != scan.project_id:
+        if base_orm.project_id != scan_orm.project_id:
             raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                status_code=HTTP_422,
                 detail=(
                     "Нельзя сравнивать сканирования разных проектов "
-                    f"({scan.project_id} и {base_scan.project_id})"
+                    f"({scan_orm.project_id} и {base_orm.project_id})"
                 ),
             )
-        comparison = compare_scans(scan, base_scan)
+        comparison = compare_scans(scan, _scan_to_schema(base_orm))
 
     exporter = EXPORTERS[req.format]
     content = exporter.export(scan, comparison)
@@ -1079,21 +1360,21 @@ def export_report(req: ExportRequest) -> ExportResponse:
     size_bytes = len(content.encode("utf-8"))
     generated_at = datetime.now(timezone.utc).isoformat()
 
-    report_id = _next_report_id
-    reports_db[report_id] = ReportMetadata(
-        id=report_id,
+    report_orm = ReportORM(
         scan_id=scan.id,
         format=req.format,
         file_name=file_name,
         mime_type=exporter.mime_type,
         size_bytes=size_bytes,
         generated_at=generated_at,
-        comparison=comparison,
+        comparison_json=json.dumps(comparison) if comparison else None,
     )
-    _next_report_id += 1
+    db.add(report_orm)
+    db.commit()
+    db.refresh(report_orm)
 
     return ExportResponse(
-        id=report_id,
+        id=report_orm.id,
         scan_id=scan.id,
         format=req.format,
         file_name=file_name,
@@ -1110,9 +1391,10 @@ def list_reports(
     scan_id: Optional[int] = Query(
         default=None, ge=1, description="Фильтр по ID сканирования"
     ),
+    db: Session = Depends(get_db),
 ) -> List[ReportMetadata]:
     """Возвращает историю сформированных отчётов (накопитель D6)."""
-    reports = list(reports_db.values())
+    query = db.query(ReportORM).order_by(ReportORM.id)
     if scan_id is not None:
-        reports = [r for r in reports if r.scan_id == scan_id]
-    return reports
+        query = query.filter(ReportORM.scan_id == scan_id)
+    return [_report_to_schema(r) for r in query.all()]
